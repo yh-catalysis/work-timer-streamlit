@@ -28,42 +28,39 @@ You can reproduce the same setup with your own Supabase project.
 - mise
 - uv
 
-#### 1. Install Supabase CLI
+#### 1. Install the Supabase CLI
+
+The version is pinned in `mise.toml`.
 
 ```bash
-mise use -g supabase@latest
-supabase --version
+mise install
 ```
 
 #### 2. Start local Supabase
 
+This also applies the schema in `supabase/migrations/`.
+
 ```bash
-supabase init
 supabase start
 ```
 
-#### 3. Apply schema
+#### 3. Create a Google OAuth client
+
+In [Google Cloud Console](https://console.cloud.google.com/auth/clients), create an OAuth client of type
+"Web application" and add `http://localhost:8501/oauth2callback` to the authorized redirect URIs.
+
+#### 4. Configure secrets
 
 ```bash
-mkdir -p supabase/migrations
-cp sql/schema.sql supabase/migrations/20260521000000_init.sql
-supabase db reset
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
 ```
 
-#### 4. Configure environment variables
-
-```bash
-cp .env.example .env
-```
-
-Set values based on `supabase start` output:
-
-```env
-SUPABASE_URL=http://127.0.0.1:54321
-SUPABASE_ANON_KEY=sb_publishable_XXXXXXXX...
-TRUSTED_DEVICE_SECRET=replace-with-a-long-random-string
-TRUSTED_DEVICE_DAYS=30
-```
+| Key | Value |
+| --- | --- |
+| `SUPABASE_URL` | `API_URL` from `supabase status` |
+| `SUPABASE_SECRET_KEY` | `SECRET_KEY` from `supabase status` |
+| `ALLOWED_EMAILS` | Google accounts allowed to use the app (empty denies everyone) |
+| `[auth]` | OAuth client ID and secret, redirect URI, and a random `cookie_secret` |
 
 #### 5. Run app
 
@@ -71,44 +68,42 @@ TRUSTED_DEVICE_DAYS=30
 uv run streamlit run app.py
 ```
 
-Open <http://localhost:8501> and sign in with your email/password account.
+Open <http://localhost:8501> and sign in with an allowed Google account.
 
-### Cloud Reproduction (Supabase)
+#### 6. Run tests
 
-#### 1. Create Supabase project
-
-Create your own project at <https://supabase.com>.
-
-#### 2. Apply schema
-
-Run `sql/schema.sql` in SQL Editor.
-
-#### 3. Create users for sign-in
-
-Create users in Supabase Dashboard > Authentication > Users.
-This app assumes account provisioning is handled by the owner/admin.
-
-#### 4. Configure Streamlit Cloud secrets
-
-Use `.streamlit/secrets.toml.example` as template:
-
-```toml
-SUPABASE_URL = "https://your-project-id.supabase.co"
-SUPABASE_ANON_KEY = "your-anon-key-here"
-TRUSTED_DEVICE_SECRET = "replace-with-a-long-random-string"
-TRUSTED_DEVICE_DAYS = "30"
+```bash
+uv run pytest -m "not db"   # no database needed
+uv run pytest -m db         # needs supabase start
 ```
+
+### Cloud Reproduction (Supabase + Streamlit Community Cloud)
+
+1. Create a project at <https://supabase.com>.
+2. Apply the schema:
+
+   ```bash
+   supabase login
+   supabase link --project-ref <your-project-ref>
+   supabase db push
+   ```
+
+3. Create a secret key (`sb_secret_...`) in Settings > API Keys.
+4. Add `https://<your-app>.streamlit.app/oauth2callback` to the redirect URIs of the Google OAuth client.
+5. Paste the contents of `.streamlit/secrets.toml.example` with your values into the app's Settings > Secrets.
 
 ### Security Notes
 
-- Timestamp tamper resistance: timestamps are set in DB RPC via now().
-- Data isolation: RLS with auth.uid() ensures per-user access only.
-- Auth mode: Supabase Email/Password.
+- Authentication: Google OIDC via `st.login()`. Streamlit manages the login cookie (30 days).
+- Authorization: only verified emails in `ALLOWED_EMAILS` can use the app.
+- Database access: only the Streamlit server, with the secret key. `anon` and `authenticated` have no privileges.
+- Data isolation: the secret key bypasses RLS, so `utils/work_logs.py` filters every query by user ID. Tests cover this.
+- Timestamp tamper resistance: timestamps are set in DB functions via `now()`.
 
 ### Tech Stack
 
 - Streamlit
-- Supabase (PostgreSQL, Auth, RLS)
+- Supabase (PostgreSQL)
 - Plotly
 - ReportLab
 - uv + mise
@@ -141,40 +136,37 @@ Streamlit + Supabase を使用した、スマートフォン対応の作業記�
 
 #### 1. Supabase CLI を導入
 
+版は `mise.toml` で固定しています。
+
 ```bash
-mise use -g supabase@latest
-supabase --version
+mise install
 ```
 
 #### 2. ローカル Supabase 起動
 
+`supabase/migrations/` のスキーマも適用されます。
+
 ```bash
-supabase init
 supabase start
 ```
 
-#### 3. スキーマ適用
+#### 3. Google の OAuth クライアントを作成
+
+[Google Cloud Console](https://console.cloud.google.com/auth/clients) で「ウェブ アプリケーション」の
+OAuth クライアントを作り、承認済みのリダイレクト URI に `http://localhost:8501/oauth2callback` を追加します。
+
+#### 4. Secrets 設定
 
 ```bash
-mkdir -p supabase/migrations
-cp sql/schema.sql supabase/migrations/20260521000000_init.sql
-supabase db reset
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
 ```
 
-#### 4. 環境変数設定
-
-```bash
-cp .env.example .env
-```
-
-`supabase start` の出力を使って設定します。
-
-```env
-SUPABASE_URL=http://127.0.0.1:54321
-SUPABASE_ANON_KEY=sb_publishable_XXXXXXXX...
-TRUSTED_DEVICE_SECRET=十分に長いランダム文字列
-TRUSTED_DEVICE_DAYS=30
-```
+| キー | 値 |
+| --- | --- |
+| `SUPABASE_URL` | `supabase status` の `API_URL` |
+| `SUPABASE_SECRET_KEY` | `supabase status` の `SECRET_KEY` |
+| `ALLOWED_EMAILS` | 利用を許可する Google アカウント（空なら全員を拒否） |
+| `[auth]` | OAuth クライアントの ID とシークレット、リダイレクト URI、ランダムな `cookie_secret` |
 
 #### 5. アプリ起動
 
@@ -182,44 +174,42 @@ TRUSTED_DEVICE_DAYS=30
 uv run streamlit run app.py
 ```
 
-<http://localhost:8501> を開いてメール/パスワードでログインします。
+<http://localhost:8501> を開き、許可した Google アカウントでログインします。
 
-### クラウド再現（Supabase）
+#### 6. テスト
 
-#### 1. Supabase プロジェクト作成
-
-<https://supabase.com> でプロジェクトを作成します。
-
-#### 2. スキーマ適用
-
-SQL Editor で `sql/schema.sql` を実行します。
-
-#### 3. ログイン用ユーザーを作成
-
-Supabase Dashboard > Authentication > Users でユーザーを作成します。
-このアプリは、オーナー/管理者が事前にアカウントを払い出す運用を想定しています。
-
-#### 4. Streamlit Cloud secrets 設定
-
-`.streamlit/secrets.toml.example` をテンプレートとして使用します。
-
-```toml
-SUPABASE_URL = "https://your-project-id.supabase.co"
-SUPABASE_ANON_KEY = "your-anon-key-here"
-TRUSTED_DEVICE_SECRET = "replace-with-a-long-random-string"
-TRUSTED_DEVICE_DAYS = "30"
+```bash
+uv run pytest -m "not db"   # DB 不要
+uv run pytest -m db         # supabase start が必要
 ```
+
+### クラウド再現（Supabase + Streamlit Community Cloud）
+
+1. <https://supabase.com> でプロジェクトを作成します。
+2. スキーマを適用します。
+
+   ```bash
+   supabase login
+   supabase link --project-ref <your-project-ref>
+   supabase db push
+   ```
+
+3. Settings > API Keys で secret key（`sb_secret_...`）を作成します。
+4. Google の OAuth クライアントのリダイレクト URI に `https://<your-app>.streamlit.app/oauth2callback` を追加します。
+5. `.streamlit/secrets.toml.example` の内容に値を入れ、アプリの Settings > Secrets に貼り付けます。
 
 ### セキュリティ設計
 
-- 時刻改ざん防止: 時刻は DB RPC 内の now() で設定
-- データ分離: RLS + auth.uid() でユーザー単位に制限
-- 認証方式: Supabase Email/Password
+- 認証: `st.login()` による Google OIDC。ログイン状態の Cookie（30日）は Streamlit が管理
+- 認可: `ALLOWED_EMAILS` にある、確認済みのメールアドレスだけが利用可能
+- DB アクセス: secret key を持つ Streamlit サーバーだけ。`anon` と `authenticated` には権限なし
+- データ分離: secret key は RLS を素通りするため、`utils/work_logs.py` が全クエリを user ID で絞り込む（テストで確認）
+- 時刻改ざん防止: 時刻は DB 関数内の `now()` で設定
 
 ### 技術スタック
 
 - Streamlit
-- Supabase（PostgreSQL / Auth / RLS）
+- Supabase（PostgreSQL）
 - Plotly
 - ReportLab
 - uv + mise

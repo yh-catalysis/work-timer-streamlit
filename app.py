@@ -1,6 +1,6 @@
 import streamlit as st
 
-from utils.auth import get_session, get_user, logout, refresh_session
+from utils.auth import get_user_email, get_user_id
 
 st.set_page_config(
     page_title="作業記録",
@@ -50,23 +50,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-refresh_session()
-
-# 招待リンク（?token_hash=）があれば未ログインでもパスワード設定ページへ
-if st.query_params.get("token_hash") or st.session_state.get("invite_session_exchanged"):
-    pages = [
-        st.Page("pages/set_password.py", title="パスワード設定", icon="🔐", default=True),
-    ]
-elif get_session():
-    user = get_user()
-    user_email = user.email if user and user.email else "(unknown user)"
+if st.user.is_logged_in:
+    user_email = get_user_email()
 
     # サイドバーにユーザー情報・ログアウト
     with st.sidebar:
-        st.markdown(f"**👤** {user_email}")
-        if st.button("ログアウト", key="sidebar_logout"):
-            logout()
+        st.markdown(f"**👤** {user_email or '(unknown user)'}")
+        st.button("ログアウト", on_click=st.logout, key="sidebar_logout")
         st.divider()
+
+    if not get_user_id():
+        st.error("このアカウントには利用権限がありません。別のアカウントを使う場合はログアウトしてください。")
+        st.button("ログアウト", on_click=st.logout, key="denied_logout")
+        st.stop()
 
     pages = [
         st.Page("pages/timer.py", title="タイマー", icon="⏱️", default=True),

@@ -1,62 +1,50 @@
 ---
-description: "Use when modifying sql/schema.sql, supabase/migrations/, or any PostgreSQL RLS/RPC code. Covers security patterns and migration sync workflow."
-applyTo: ["sql/**", "supabase/migrations/**"]
+description: "Use when modifying supabase/migrations/ or any PostgreSQL grant/RPC code. Covers security patterns and the migration workflow."
+applyTo: "supabase/migrations/**"
 ---
 # Supabase Schema Conventions
 
-## RLS Policy Pattern
+Only the Streamlit server accesses the database, using the secret key (`service_role`).
+`service_role` bypasses RLS, so RLS is a closed door for everyone else, not the per-user filter.
 
-Always use the subquery form to avoid per-row re-evaluation:
+## Table Pattern
 
 ```sql
--- ✅ Correct
-USING ((select auth.uid()) = user_id)
-
--- ❌ Wrong — re-evaluated for every row
-USING (auth.uid() = user_id)
+CREATE TABLE public.my_table (
+  user_id text NOT NULL CHECK (user_id <> ''),  -- Google `sub` claim
+  ...
+);
+ALTER TABLE public.my_table ENABLE ROW LEVEL SECURITY;  -- no policies
+REVOKE ALL ON public.my_table FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.my_table TO service_role;
 ```
+
+New tables are not exposed to the Data API automatically, so the `GRANT` is required.
 
 ## RPC Function Pattern
 
-Every RPC function must include all three of these:
-
 ```sql
-CREATE OR REPLACE FUNCTION public.my_function(...)
+CREATE FUNCTION public.my_function(p_user_id text, ...)
 RETURNS ...
 LANGUAGE plpgsql
 SECURITY INVOKER          -- not SECURITY DEFINER
 SET search_path = ''      -- prevent schema injection
-AS $$
-BEGIN
-  IF auth.uid() IS NULL THEN
-    RAISE EXCEPTION 'Not authenticated';
-  END IF;
-  -- use auth.uid() directly here (no p_user_id argument)
-  ...
-END;
-$$;
+AS $$ ... $$;
 
-REVOKE EXECUTE ON FUNCTION public.my_function(...) FROM anon;
+REVOKE EXECUTE ON FUNCTION public.my_function(...) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.my_function(...) TO service_role;
 ```
 
-Key rules:
-- Never accept a `p_user_id` parameter — always use `auth.uid()` internally
-- `SECURITY INVOKER` ensures RLS policies apply to the function's queries
-- `SET search_path = ''` prevents search path injection attacks
-- Always revoke `EXECUTE` from `anon` role
+- Take `p_user_id` and filter every statement by it. `auth.uid()` is always NULL here
+- Set timestamps with `now()`; never accept them as arguments
+- Revoke from `PUBLIC` too, because Postgres grants `EXECUTE` to it by default
 
-## Migration Sync Workflow
-
-`sql/schema.sql` is the **source of truth**. After any change:
+## Migration Workflow
 
 ```bash
-cp sql/schema.sql supabase/migrations/20260521000000_init.sql
+supabase migration new <name>
 supabase db reset
+uv run pytest -m db
 ```
 
-Both files must always be identical.
-
-## Table Access
-
-- Never grant `SELECT` to `anon` on application tables (prevents GraphQL schema exposure)
-- RLS handles per-row access for `authenticated` role
+Never edit a migration that has already been applied.

@@ -5,22 +5,16 @@
 """
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any
 
 import streamlit as st
 
-from utils.auth import get_user_id, refresh_session
-from utils.supabase_client import get_client
+from utils import work_logs
+from utils.auth import require_user_id
 
 JST = timezone(timedelta(hours=9))
 
-refresh_session()
-user_id = get_user_id()
-if not user_id:
-    st.switch_page("pages/login.py")
-    st.stop()
-
-sb = get_client()
+user_id = require_user_id()
 
 
 def to_jst(dt: datetime) -> datetime:
@@ -31,8 +25,7 @@ def to_jst(dt: datetime) -> datetime:
 
 @st.cache_data(ttl=10, show_spinner="読み込み中...")
 def fetch_history(uid: str) -> list[dict[str, Any]]:
-    resp = sb.table("work_logs").select("*").eq("user_id", uid).order("start_time", desc=True).execute()
-    return [cast("dict[str, Any]", row) for row in (resp.data or []) if isinstance(row, dict)]
+    return work_logs.fetch_history(uid)
 
 
 # ----------------------------------------------------------------
@@ -46,7 +39,7 @@ if st.session_state.get("delete_target_id"):
     col_yes, col_no = st.columns(2)
     with col_yes:
         if st.button("🗑️ 削除する", type="primary", key="confirm_del"):
-            sb.table("work_logs").delete().eq("id", target_id).eq("user_id", user_id).execute()
+            work_logs.delete(user_id, target_id)
             st.session_state["delete_target_id"] = None
             st.cache_data.clear()
             st.rerun()

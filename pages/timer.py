@@ -12,18 +12,13 @@ from typing import Any
 
 import streamlit as st
 
-from utils.auth import get_user_id, refresh_session
-from utils.supabase_client import get_client
+from utils import work_logs
+from utils.auth import require_user_id
 
 JST = timezone(timedelta(hours=9))
 RECENT_PILL_COUNT = 3
 
-refresh_session()
-sb = get_client()
-user_id = get_user_id()
-if not user_id:
-    st.switch_page("pages/login.py")
-    st.stop()
+user_id = require_user_id()
 
 
 # ---- セッション状態の初期化 ----
@@ -33,20 +28,6 @@ if "active_start_time" not in st.session_state:
     st.session_state["active_start_time"] = None
 if "timer_initialized" not in st.session_state:
     st.session_state["timer_initialized"] = False
-
-
-def fetch_active_log() -> dict[str, Any] | None:
-    """DB から進行中（end_time IS NULL）レコードを取得する。"""
-    resp = (
-        sb.table("work_logs").select("id, start_time").eq("user_id", user_id).is_("end_time", "null").limit(1).execute()
-    )
-    if not resp.data or not isinstance(resp.data, list):
-        return None
-
-    first = resp.data[0]
-    if not isinstance(first, dict):
-        return None
-    return first
 
 
 def _unique_by_recent(rows: list[dict[str, Any]], field_name: str) -> list[str]:
@@ -88,23 +69,28 @@ def _resolve_input_value(
 
 def fetch_suggestions() -> tuple[list[str], list[str]]:
     """過去入力から新しい順のユニークな相手先・作業内容リストを取得する。"""
-    resp = (
-        sb.table("work_logs")
-        .select("client, task_detail")
-        .eq("user_id", user_id)
-        .not_.is_("end_time", "null")
-        .order("end_time", desc=True)
-        .execute()
-    )
-    rows = [r for r in resp.data or [] if isinstance(r, dict)]
+    rows = work_logs.fetch_past_inputs(user_id)
     clients = _unique_by_recent(rows, "client")
     tasks = _unique_by_recent(rows, "task_detail")
     return clients, tasks
 
 
+@st.fragment(run_every=1)
+def show_elapsed(start_time: datetime) -> None:
+    """経過時間だけを1秒ごとに描き直す。
+
+    ページ全体を sleep と rerun で描き直し続けると、描画が完了しないので、
+    前の画面の部品（作業開始ボタンなど）が片付けられずに残る。
+    """
+    total_secs = int((datetime.now(UTC) - start_time).total_seconds())
+    h, remainder = divmod(total_secs, 3600)
+    m, s = divmod(remainder, 60)
+    st.markdown(f'<div class="elapsed">⏱ {h:02d}:{m:02d}:{s:02d}</div>', unsafe_allow_html=True)
+
+
 # ---- 起動時チェック（初回のみ DB を確認してレジューム） ----
 if not st.session_state["timer_initialized"]:
-    active = fetch_active_log()
+    active = work_logs.fetch_active(user_id)
     if active:
         st.session_state["active_log_id"] = active["id"]
         st.session_state["active_start_time"] = datetime.fromisoformat(active["start_time"])
@@ -125,15 +111,9 @@ if st.session_state["active_log_id"]:
     if start_time.tzinfo is None:
         start_time = start_time.replace(tzinfo=UTC)
 
-    now_utc = datetime.now(UTC)
-    elapsed = now_utc - start_time
-    total_secs = int(elapsed.total_seconds())
-    h, remainder = divmod(total_secs, 3600)
-    m, s = divmod(remainder, 60)
-
     start_jst = start_time.astimezone(JST)
     st.info(f"📌 作業開始: **{start_jst.strftime('%Y/%m/%d %H:%M')}**")
-    st.markdown(f'<div class="elapsed">⏱ {h:02d}:{m:02d}:{s:02d}</div>', unsafe_allow_html=True)
+    show_elapsed(start_time)
     st.write("")
 
     # 候補一覧を取得
@@ -235,25 +215,22 @@ if st.session_state["active_log_id"]:
 
     if st.button("✅ 作業終了", disabled=not can_finish, type="primary", key="finish_btn"):
         with st.spinner("記録を確定しています..."):
-            sb.rpc(
-                "complete_work_log",
-                {
-                    "p_log_id": st.session_state["active_log_id"],
-                    "p_client": str(client_val).strip(),
-                    "p_task_detail": str(task_val).strip(),
-                },
-            ).execute()
+            completed = work_logs.complete(
+                user_id,
+                st.session_state["active_log_id"],
+                client=str(client_val).strip(),
+                task_detail=str(task_val).strip(),
+            )
         st.session_state["active_log_id"] = None
         st.session_state["active_start_time"] = None
         st.session_state["timer_initialized"] = False
-        st.success("✅ 作業を終了しました!")
-        st.balloons()
+        if completed:
+            st.success("✅ 作業を終了しました!")
+            st.balloons()
+        else:
+            st.warning("この作業は、別の画面ですでに終了または削除されています。")
         time.sleep(1.5)
         st.rerun()
-
-    # 1秒ごとに経過時間を更新
-    time.sleep(1)
-    st.rerun()
 
 else:
     # ============================================================
@@ -266,18 +243,9 @@ else:
 
     if st.button("🚀 作業開始", type="primary", key="start_btn", width="stretch"):
         with st.spinner("開始しています..."):
-            resp = sb.rpc("start_work_log", {}).execute()
-            log_id = resp.data
+            log = work_logs.start(user_id)
 
-        # DB から実際の start_time を取得
-        rec = sb.table("work_logs").select("start_time").eq("id", log_id).single().execute()
-        rec_data = rec.data if isinstance(rec.data, dict) else {}
-        start_time_raw = rec_data.get("start_time")
-        if not isinstance(start_time_raw, str):
-            st.error("開始時刻の取得に失敗しました。再度お試しください。")
-            st.stop()
-
-        st.session_state["active_log_id"] = log_id
-        st.session_state["active_start_time"] = datetime.fromisoformat(start_time_raw)
+        st.session_state["active_log_id"] = log["id"]
+        st.session_state["active_start_time"] = datetime.fromisoformat(log["start_time"])
         st.session_state["timer_initialized"] = True
         st.rerun()
