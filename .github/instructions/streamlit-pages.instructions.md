@@ -8,16 +8,10 @@ applyTo: "pages/**/*.py"
 ## Required Boilerplate (top of every page)
 
 ```python
-from utils.auth import get_user_id, refresh_session
-from utils.supabase_client import get_client
+from utils import work_logs
+from utils.auth import require_user_id
 
-refresh_session()
-user_id = get_user_id()
-if not user_id:
-    st.switch_page("pages/login.py")
-    st.stop()
-
-sb = get_client()
+user_id = require_user_id()
 ```
 
 ## Session State
@@ -26,15 +20,14 @@ sb = get_client()
 | ------------------- | --------------- | ------------------------------------------- |
 | `active_log_id`     | `str` or `None` | ID of in-progress work_log record           |
 | `timer_initialized` | `bool`          | Guards one-time DB check on timer page load |
-| `supabase_session`  | `Session`       | Raw Supabase auth session object            |
 
 Always check `if "key" not in st.session_state` before initializing.
 
 ## DB Interaction
 
-- Call `refresh_session()` at page top — required to restore auth after navigation
+- Query only through `utils/work_logs.py`, passing `user_id`. The secret key bypasses RLS,
+  so a missing `user_id` filter exposes other users' records
 - After any INSERT/UPDATE/DELETE that changes displayed state, call `st.rerun()`
-- Use `.execute()` and check `.data` for results; handle `None` gracefully
 
 ## Mobile-First Layout
 
@@ -44,9 +37,9 @@ Always check `if "key" not in st.session_state` before initializing.
 
 ## Timer Page Specifics
 
-- `start_work_log()` RPC takes **no arguments** (user_id resolved server-side)
 - Disable the "End" button when `client` or `task_detail` is empty:
   ```python
   st.button("終了", disabled=not (client and task_detail))
   ```
-- Use `time.sleep(1); st.rerun()` for the live elapsed-time counter
+- Update the live elapsed-time counter with `@st.fragment(run_every=1)`. Never loop the whole page with
+  `time.sleep(1); st.rerun()`: the run never finishes, so widgets from the previous screen stay visible

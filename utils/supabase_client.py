@@ -1,22 +1,28 @@
-import os
-from functools import lru_cache
+"""Supabase クライアント。
 
-from dotenv import load_dotenv
+secret key（service_role 権限）を使うので RLS は効かない。
+ページから直接使わず、必ず utils.work_logs を通すこと。
+"""
 
-from supabase import Client, create_client
+import streamlit as st
 
-load_dotenv()
+from supabase import Client, ClientOptions, create_client
 
 
-@lru_cache(maxsize=1)
+def _require_secret(key: str) -> str:
+    value = str(st.secrets.get(key, "")).strip()
+    if not value:
+        msg = f"{key} が未設定です。.streamlit/secrets.toml（Cloud では Secrets）を確認してください。"
+        raise ValueError(msg)
+    return value
+
+
+@st.cache_resource(scope="session", show_spinner=False)
 def get_client() -> Client:
-    """Supabase クライアントのシングルトン。同一プロセス内で使い回す。"""
-    url = os.environ.get("SUPABASE_URL", "")
-    key = os.environ.get("SUPABASE_ANON_KEY", "")
-    if not url or not key:
-        message = (
-            "環境変数 SUPABASE_URL / SUPABASE_ANON_KEY が未設定です。"
-            " .env ファイルまたは Streamlit Secrets を確認してください。"
-        )
-        raise ValueError(message)
-    return create_client(url, key)
+    """セッションごとに1つのクライアントを返す（HTTP 接続をスレッド間で共有しない）。"""
+    return create_client(
+        _require_secret("SUPABASE_URL"),
+        _require_secret("SUPABASE_SECRET_KEY"),
+        # Supabase Auth は使わないので、セッションの保存と更新を止める
+        options=ClientOptions(auto_refresh_token=False, persist_session=False),
+    )

@@ -7,25 +7,19 @@
 """
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from utils.auth import get_user_id, refresh_session
-from utils.supabase_client import get_client
+from utils import work_logs
+from utils.auth import require_user_id
 
 JST = timezone(timedelta(hours=9))
 MONTHS_PER_YEAR = 12
 
-refresh_session()
-user_id = get_user_id()
-if not user_id:
-    st.switch_page("pages/login.py")
-    st.stop()
-
-sb = get_client()
+user_id = require_user_id()
 
 
 @st.cache_data(ttl=30, show_spinner="データを取得中...")
@@ -37,17 +31,7 @@ def fetch_records(uid: str, y: int, m: int) -> list[dict[str, Any]]:
         if m == MONTHS_PER_YEAR
         else datetime(y, m + 1, 1, tzinfo=JST).astimezone(UTC)
     )
-    resp = (
-        sb.table("work_logs")
-        .select("*")
-        .eq("user_id", uid)
-        .not_.is_("end_time", "null")
-        .gte("start_time", start.isoformat())
-        .lt("start_time", end.isoformat())
-        .order("start_time")
-        .execute()
-    )
-    return [cast("dict[str, Any]", row) for row in (resp.data or []) if isinstance(row, dict)]
+    return work_logs.fetch_completed_between(uid, start, end)
 
 
 # ---- UI ----

@@ -1,0 +1,3 @@
+# 標準の版ファイルが無いツールだけをここで固定する（Python は .python-version、依存は uv.lock）
+[tools]
+supabase = "3.7.0"

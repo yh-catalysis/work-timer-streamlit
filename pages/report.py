@@ -5,26 +5,19 @@ PDFレポートページ
 """
 
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any
 
 import streamlit as st
 
-from utils.auth import get_user, get_user_id, refresh_session
+from utils import work_logs
+from utils.auth import get_user_email, require_user_id
 from utils.pdf_generator import generate_pdf
-from utils.supabase_client import get_client
 
 JST = timezone(timedelta(hours=9))
 MONTHS_PER_YEAR = 12
 WorkLogRecord = dict[str, Any]
 
-refresh_session()
-user_id = get_user_id()
-if not user_id:
-    st.switch_page("pages/login.py")
-    st.stop()
-
-sb = get_client()
-user = get_user()
+user_id = require_user_id()
 
 
 def _load_month_records(year: int, month: int) -> list[WorkLogRecord]:
@@ -36,18 +29,7 @@ def _load_month_records(year: int, month: int) -> list[WorkLogRecord]:
         else datetime(year, month + 1, 1, tzinfo=JST).astimezone(UTC)
     )
 
-    resp = (
-        sb.table("work_logs")
-        .select("*")
-        .eq("user_id", user_id)
-        .not_.is_("end_time", "null")
-        .gte("start_time", start_utc.isoformat())
-        .lt("start_time", end_utc.isoformat())
-        .order("start_time")
-        .execute()
-    )
-
-    return [cast("WorkLogRecord", raw_record.copy()) for raw_record in resp.data or [] if isinstance(raw_record, dict)]
+    return work_logs.fetch_completed_between(user_id, start_utc, end_utc)
 
 
 def _unique_text_options(records: list[WorkLogRecord], field_name: str) -> list[str]:
@@ -153,12 +135,8 @@ else:
     else:
         _normalize_record_datetimes(filtered_records)
 
-        user_email = ""
-        if user is not None and user.email:
-            user_email = str(user.email)
-
         with st.spinner("PDF を生成中..."):
-            pdf_bytes = generate_pdf(filtered_records, y, m, user_email=user_email)
+            pdf_bytes = generate_pdf(filtered_records, y, m, user_email=get_user_email())
 
         filename = f"work_report_{y}{m:02d}.pdf"
         st.success(f"✅ {len(filtered_records)} 件のレコードから PDF を生成しました。")

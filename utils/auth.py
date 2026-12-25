@@ -1,162 +1,40 @@
-import os
-import time
-from contextlib import suppress
+"""認証と認可のヘルパー。
+
+認証は st.login()（Google OIDC）に任せる。ログイン状態の Cookie は Streamlit が管理する。
+認可は Secrets の ALLOWED_EMAILS で行う。未設定や空なら全員を拒否する。
+"""
 
 import streamlit as st
-from streamlit_cookies_manager import EncryptedCookieManager
-
-from supabase import AuthApiError, AuthRetryableError, AuthUnknownError
-from utils.supabase_client import get_client
-
-AUTH_EXCEPTIONS = (AuthApiError, AuthRetryableError, AuthUnknownError, ValueError)
-COOKIE_REFRESH_TOKEN_KEY = "wt_refresh_token"  # noqa: S105
-COOKIE_REFRESH_EXPIRES_AT_KEY = "wt_refresh_expires_at"
 
 
-def get_session():
-    """現在の Supabase セッションを返す。未ログインなら None。"""
-    return st.session_state.get("supabase_session")
+def _allowed_emails() -> set[str]:
+    raw = st.secrets.get("ALLOWED_EMAILS", [])
+    # 文字列を1文字ずつの許可リストと取り違えないよう、リスト以外は1件として扱う
+    values = [raw] if isinstance(raw, str) else raw
+    return {email for value in values if (email := str(value).strip().lower())}
 
 
-def get_user():
-    """ログイン中ユーザーオブジェクトを返す。未ログインなら None。"""
-    session = get_session()
-    return session.user if session else None
+def get_user_email() -> str:
+    """ログイン中のユーザーのメールアドレスを返す。無ければ空文字。"""
+    return str(st.user.get("email") or "").strip()
 
 
 def get_user_id() -> str | None:
-    user = get_user()
-    return str(user.id) if user else None
+    """利用を許可されたユーザーの ID（Google の sub クレーム）を返す。
 
-
-def _trusted_device_days() -> int:
-    raw = os.environ.get("TRUSTED_DEVICE_DAYS", "30")
-    try:
-        days = int(raw)
-    except ValueError:
-        return 30
-    return min(max(days, 1), 365)
-
-
-def _get_cookie_manager() -> EncryptedCookieManager | None:
-    secret = os.environ.get("TRUSTED_DEVICE_SECRET", "").strip()
-    if not secret:
+    未ログイン、メール未確認、許可リストに無い場合は None。
+    """
+    if not st.user.is_logged_in or st.user.get("email_verified") is not True:
         return None
-
-    manager = st.session_state.get("_cookie_manager")
-    if manager is None:
-        manager = EncryptedCookieManager(prefix="work_timer", password=secret)
-        st.session_state["_cookie_manager"] = manager
-    return manager
+    if get_user_email().lower() not in _allowed_emails():
+        return None
+    return str(st.user.get("sub") or "") or None
 
 
-def _cookies_ready(manager: EncryptedCookieManager) -> bool:
-    with suppress(Exception):
-        ready = manager.ready()
-        if ready:
-            st.session_state.pop("_cookie_bootstrap_pending", None)
-            return True
-
-        if not st.session_state.get("_cookie_bootstrap_pending"):
-            st.session_state["_cookie_bootstrap_pending"] = True
-            st.rerun()
-    return False
-
-
-def _persist_session_cookie(refresh_token: str) -> None:
-    manager = _get_cookie_manager()
-    if manager is None or not _cookies_ready(manager):
-        return
-
-    expires_at = int(time.time()) + (_trusted_device_days() * 24 * 60 * 60)
-    manager[COOKIE_REFRESH_TOKEN_KEY] = refresh_token
-    manager[COOKIE_REFRESH_EXPIRES_AT_KEY] = str(expires_at)
-    manager.save()
-
-
-def _clear_session_cookie() -> None:
-    manager = _get_cookie_manager()
-    if manager is None or not _cookies_ready(manager):
-        return
-
-    if COOKIE_REFRESH_TOKEN_KEY in manager:
-        del manager[COOKIE_REFRESH_TOKEN_KEY]
-    if COOKIE_REFRESH_EXPIRES_AT_KEY in manager:
-        del manager[COOKIE_REFRESH_EXPIRES_AT_KEY]
-    manager.save()
-
-
-def _restore_session_from_cookie(client) -> None:
-    manager = _get_cookie_manager()
-    if manager is None or not _cookies_ready(manager):
-        return
-
-    refresh_token = manager.get(COOKIE_REFRESH_TOKEN_KEY)
-    expires_at_raw = manager.get(COOKIE_REFRESH_EXPIRES_AT_KEY)
-    if not refresh_token:
-        return
-
-    if expires_at_raw:
-        try:
-            if int(expires_at_raw) <= int(time.time()):
-                _clear_session_cookie()
-                return
-        except ValueError:
-            _clear_session_cookie()
-            return
-
-    with suppress(*AUTH_EXCEPTIONS):
-        refreshed = client.auth.refresh_session(refresh_token)
-        if refreshed.session:
-            st.session_state["supabase_session"] = refreshed.session
-            _persist_session_cookie(refreshed.session.refresh_token)
-        else:
-            _clear_session_cookie()
-        return
-
-    _clear_session_cookie()
-
-
-def _sync_existing_session(client, session) -> None:
-    with suppress(*AUTH_EXCEPTIONS):
-        client.auth.set_session(session.access_token, session.refresh_token)
-        return
-
-    st.session_state.pop("supabase_session", None)
-    _clear_session_cookie()
-
-
-def refresh_session():
-    """ページ読み込みごとにクライアントのセッションを再設定する。"""
-    session = get_session()
-    client = get_client()
-
-    if session:
-        _sync_existing_session(client, session)
-        return
-
-    _restore_session_from_cookie(client)
-
-
-def login(email: str, password: str) -> tuple[bool, str]:
-    """メール/パスワードでログイン。成功なら (True, "")、失敗なら (False, エラーメッセージ)。"""
-    try:
-        client = get_client()
-        resp = client.auth.sign_in_with_password({"email": email, "password": password})
-        st.session_state["supabase_session"] = resp.session
-        if resp.session:
-            _persist_session_cookie(resp.session.refresh_token)
-    except AUTH_EXCEPTIONS as e:
-        return False, str(e)
-
-    return True, ""
-
-
-def logout():
-    """ログアウトしてセッションをクリアする。"""
-    with suppress(*AUTH_EXCEPTIONS):
-        # local scope only: 他デバイスのセッションは維持する
-        get_client().auth.sign_out({"scope": "local"})
-    st.session_state.pop("supabase_session", None)
-    _clear_session_cookie()
-    st.rerun()
+def require_user_id() -> str:
+    """get_user_id() と同じ。許可されていなければページの実行を止める。"""
+    user_id = get_user_id()
+    if not user_id:
+        st.error("ログインが必要です。")
+        st.stop()
+    return user_id

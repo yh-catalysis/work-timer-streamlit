@@ -1,119 +1,92 @@
 -- =============================================================
--- work_logs テーブル定義
+-- アクセス制御の方針
+-- このスキーマに触るのは、secret key（service_role）を持つ Streamlit サーバーだけ。
+--   - anon / authenticated には権限もポリシーも与えない（publishable key では何も読めない）
+--   - service_role は RLS を素通りするので、ユーザーごとの分離はアプリ側の
+--     utils/work_logs.py が user_id の絞り込みで行う
+--   - 新しいテーブルは Data API に自動で公開されないので、GRANT を明示する
 -- =============================================================
-CREATE TABLE IF NOT EXISTS public.work_logs (
+
+CREATE TABLE public.work_logs (
   id          uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id     uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  -- Google の ID トークンの sub クレーム。メールアドレスと違って変わらず、再利用もされない
+  user_id     text        NOT NULL CHECK (user_id <> ''),
   start_time  timestamptz NOT NULL DEFAULT now(),
   end_time    timestamptz,
   client      text,
   task_detail text,
-  created_at  timestamptz NOT NULL DEFAULT now()
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  CHECK (end_time >= start_time)
 );
 
--- インデックス（ユーザー別・日時検索の高速化）
-CREATE INDEX IF NOT EXISTS idx_work_logs_user_id    ON public.work_logs (user_id);
-CREATE INDEX IF NOT EXISTS idx_work_logs_start_time ON public.work_logs (start_time DESC);
+CREATE INDEX idx_work_logs_user_start ON public.work_logs (user_id, start_time DESC);
 
--- =============================================================
--- Row Level Security (RLS)
--- =============================================================
+-- 進行中の記録は1人1件まで（複数のタブから同時に開始しても重複しない）
+CREATE UNIQUE INDEX uq_work_logs_active ON public.work_logs (user_id) WHERE end_time IS NULL;
+
 ALTER TABLE public.work_logs ENABLE ROW LEVEL SECURITY;
 
-CREATE POLICY "select_own_logs"
-  ON public.work_logs FOR SELECT
-  USING ((select auth.uid()) = user_id);
-
-CREATE POLICY "insert_own_logs"
-  ON public.work_logs FOR INSERT
-  WITH CHECK ((select auth.uid()) = user_id);
-
-CREATE POLICY "update_own_logs"
-  ON public.work_logs FOR UPDATE
-  USING ((select auth.uid()) = user_id);
-
-CREATE POLICY "delete_own_logs"
-  ON public.work_logs FOR DELETE
-  USING ((select auth.uid()) = user_id);
-
--- authenticated ロールに操作権限を明示付与（Supabase Cloud ではデフォルト権限が自動付与されないことがある）
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.work_logs TO authenticated;
-
--- anon ロールからは全権限を剥奪（未ログインユーザーはアクセス不可 / GraphQL スキーマ露出も防ぐ）
-REVOKE ALL ON public.work_logs FROM anon;
+REVOKE ALL ON public.work_logs FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.work_logs TO service_role;
 
 -- =============================================================
--- RPC: 作業開始 -- start_time は DB の now() で設定（改ざん防止）
--- SECURITY INVOKER: 呼び出しユーザーの権限で実行（RLS が正しく機能する）
--- SET search_path = '': スキーマインジェクション攻撃を防止
+-- RPC: 作業開始 -- start_time は DB の now() で設定する
+-- 進行中の記録があれば、新しく作らずにそれを返す
 -- =============================================================
-CREATE OR REPLACE FUNCTION public.start_work_log()
-RETURNS uuid
+CREATE FUNCTION public.start_work_log(p_user_id text)
+RETURNS public.work_logs
 LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = ''
 AS $$
 DECLARE
-  v_id      uuid;
-  v_user_id uuid;
+  v_log public.work_logs;
 BEGIN
-  v_user_id := auth.uid();
+  INSERT INTO public.work_logs (user_id)
+  VALUES (p_user_id)
+  ON CONFLICT (user_id) WHERE end_time IS NULL DO NOTHING
+  RETURNING * INTO v_log;
 
-  IF v_user_id IS NULL THEN
-    RAISE EXCEPTION 'Not authenticated';
+  IF v_log.id IS NULL THEN
+    SELECT * INTO v_log
+      FROM public.work_logs
+     WHERE user_id = p_user_id
+       AND end_time IS NULL;
   END IF;
 
-  -- すでに進行中のレコードがある場合は新規作成しない（冪等性）
-  SELECT id INTO v_id
-    FROM public.work_logs
-   WHERE user_id = v_user_id
-     AND end_time IS NULL
-   LIMIT 1;
-
-  IF v_id IS NOT NULL THEN
-    RETURN v_id;
-  END IF;
-
-  INSERT INTO public.work_logs (user_id, start_time)
-  VALUES (v_user_id, now())
-  RETURNING id INTO v_id;
-
-  RETURN v_id;
+  RETURN v_log;
 END;
 $$;
 
--- anon ロールから RPC の実行権限を剥奪
-REVOKE EXECUTE ON FUNCTION public.start_work_log() FROM anon;
-
 -- =============================================================
--- RPC: 作業終了 -- end_time は DB の now() で設定（改ざん防止）
--- SECURITY INVOKER: 呼び出しユーザーの権限で実行（RLS が正しく機能する）
--- SET search_path = '': スキーマインジェクション攻撃を防止
+-- RPC: 作業終了 -- end_time は DB の now() で設定する
+-- 終了できたら true。対象が無い（他人の記録、終了済み、削除済み）なら false
 -- =============================================================
-CREATE OR REPLACE FUNCTION public.complete_work_log(
+CREATE FUNCTION public.complete_work_log(
+  p_user_id     text,
   p_log_id      uuid,
   p_client      text,
   p_task_detail text
 )
-RETURNS void
+RETURNS boolean
 LANGUAGE plpgsql
 SECURITY INVOKER
 SET search_path = ''
 AS $$
 BEGIN
-  IF auth.uid() IS NULL THEN
-    RAISE EXCEPTION 'Not authenticated';
-  END IF;
-
   UPDATE public.work_logs
      SET end_time    = now(),
          client      = p_client,
          task_detail = p_task_detail
    WHERE id      = p_log_id
-     AND user_id = auth.uid()
+     AND user_id = p_user_id
      AND end_time IS NULL;
+  RETURN FOUND;
 END;
 $$;
 
--- anon ロールから RPC の実行権限を剥奪
-REVOKE EXECUTE ON FUNCTION public.complete_work_log(uuid, text, text) FROM anon;
+-- 関数の EXECUTE は既定で PUBLIC に付くので、PUBLIC からも外す
+REVOKE EXECUTE ON FUNCTION public.start_work_log(text) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION public.complete_work_log(text, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.start_work_log(text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.complete_work_log(text, uuid, text, text) TO service_role;
